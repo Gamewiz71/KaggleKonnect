@@ -29,3 +29,36 @@ test('unauthenticated calls blocked',async()=>{
  const w=makeWorker(async()=>{throw Error('must not call API')});
  assert.equal((await invoke(w,'notebook_status',{},false)).status,401);
 });
+
+test('submission requires confirmation without network call',async()=>{
+ const w=makeWorker(async()=>{throw Error('must not call API')});
+ const r=await (await invoke(w,'run_notebook_by_name',{confirm:false})).json();
+ assert.equal(r.result.isError,true);
+ assert.match(r.result.content[0].text,/confirmation/i);
+});
+test('source retrieval fails closed if metadata missing',async()=>{
+ let calls=0;const w=makeWorker(async()=>{calls++;return Response.json({source:'print(1)'})});
+ const r=await (await invoke(w,'run_notebook_by_name',{confirm:true})).json();
+ assert.equal(r.result.isError,true);assert.equal(calls,1);
+});
+test('prepare preserves attachments and does not submit',async()=>{
+ const w=makeWorker(async()=>{throw Error('must not call API')});
+ const r=await (await invoke(w,'prepare_notebook',{source:'print(1)',metadata:{id:'owner/notebook',datasetSources:['owner/data']}})).json();
+ assert.deepEqual(JSON.parse(r.result.content[0].text).saveRequest.datasetSources,['owner/data']);
+});
+test('status extracts numeric session ID',async()=>{
+ const w=makeWorker(async()=>Response.json({status:'RUNNING',kernelSessionId:123}));
+ const r=await (await invoke(w,'notebook_status')).json();
+ assert.equal(JSON.parse(r.result.content[0].text).sessionId,123);
+});
+test('restart does not submit while cancellation is pending',async()=>{
+ let calls=0;const w=makeWorker(async(url)=>{
+ calls++;
+ if(url.endsWith('/GetKernel'))return Response.json({source:'print(1)',metadata:{id:'owner/notebook'}});
+ if(url.endsWith('/GetKernelSessionStatus'))return Response.json({status:'RUNNING',sessionId:123});
+ if(url.endsWith('/CancelKernelSession'))return Response.json({});
+ throw Error('unexpected submission');
+ });
+ const r=await (await invoke(w,'restart_notebook',{confirm:true,sessionId:123})).json();
+ assert.equal(JSON.parse(r.result.content[0].text).restartSubmitted,false);assert.equal(calls,4);
+});
