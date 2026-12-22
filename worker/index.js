@@ -35,6 +35,16 @@ for(const [name,description,properties,required,readOnly] of [
  ["run_notebook_by_name","Experimental: retrieve and resubmit a notebook preserving metadata.",launchFields,["confirm"],false],
  ["save_notebook","Experimental: submit edited or new notebook source with explicit metadata.",{source:{type:"string"},metadata:{type:"object"},accelerator:{type:"string"},timeoutSeconds:{type:"integer",minimum:60,maximum:43200},confirm:{type:"boolean"}},["source","metadata","confirm"],false]
 ])tools.push({name,description,inputSchema:{type:"object",properties,required,additionalProperties:false},annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:readOnly,openWorldHint:true}});
+tools.push({
+ name:"generate_klein_image",
+ description:"Render a prompt with the private Klein V6 template. Preview with confirm=false. With explicit approval confirm=true creates one new private GPU notebook. Check its returned version with notebook_status and retrieve_image using the returned path. Never resubmit an uncertain run.",
+ inputSchema:{type:"object",additionalProperties:false,required:["prompt","confirm"],properties:{
+   prompt:{type:"string",minLength:1,maxLength:2000},confirm:{type:"boolean"},
+   seed:{type:"integer",minimum:-1,maximum:4294967295},
+   size:{type:"string",enum:["512x512","768x768","1024x1024","768x1024","1024x768"]}
+ }},
+ annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}
+});
 class SafeError extends Error {}
 function prepareSubmission(args){
  if(typeof args.source!=="string"||!args.source.trim()||args.source.length>1000000)throw new SafeError("Notebook source must be nonempty and under 1 million characters.");
@@ -203,7 +213,40 @@ async function resolveSession(status,nb,env,fetcher){
    return {sessionId,source:"Kaggle search"};
  }catch(e){return miss(e instanceof SafeError?e.message:"Session lookup unavailable.");}
 }
+async function generateKlein(args,env,fetcher){
+ const {prompt,confirm,size="512x512",seed=-1}=args??{};
+ if(typeof prompt!=="string"||!prompt.trim()||prompt.length>2000||typeof confirm!=="boolean"||
+   !["512x512","768x768","1024x1024","768x1024","1024x768"].includes(size)||
+   !Number.isInteger(seed)||seed< -1||seed>4294967295)throw new SafeError("Check the prompt, size, seed and confirmation.");
+ const {owner,notebook}=config(env);
+ if(notebook!=="flux-2-klein-9b-int8-dual-t4")throw new SafeError("Klein V6 template is not configured.");
+ const {source,metadata:m}=await retrieveSource({owner,notebook,version:6},env,fetcher);
+ const n=JSON.parse(source);
+ if(m.ref!==owner+"/"+notebook||!m.isPrivate||!m.enableGpu||m.enableTpu||!m.datasetDataSources?.length||
+    m.machineShape!=="NvidiaTeslaT4"||n.cells?.[6]?.cell_type!=="code"||
+    !String(n.cells[6].source).includes("latest_image = make_image("))throw new SafeError("Unexpected Klein V6 template. No submission.");
+ n.cells=n.cells.slice(0,7);
+ for(const c of n.cells)if(c.cell_type==="code"){c.outputs=[];c.execution_count=null;}
+ // A JSON string literal keeps quotes and newlines in the prompt inside Python data.
+ n.cells[6].source=[
+   "import shutil", "PROMPT = "+JSON.stringify(prompt),
+   "latest_image = make_image(PROMPT, ("+size.replace("x",", ")+"), "+seed+", None)",
+   "shutil.copyfile(latest_image, '/kaggle/working/klein.png')","release_model()"
+ ].join("\n");
+ const preview={owner,size,seed,filePath:"klein.png",private:true,accelerator:m.machineShape};
+ if(!confirm)return {...preview,submitted:false};
+ const suffix=crypto.randomUUID().slice(0,12).replace("-","");
+ const slug="klein-image-"+suffix;
+ const request=prepareSubmission({metadata:{...m,id:undefined,ref:owner+"/"+slug,title:"Klein Image "+suffix,kernelExecutionType:"SAVE_AND_RUN_ALL"},source:JSON.stringify(n),timeoutSeconds:1200});
+ delete request.id;
+ const r=await api(env,"kernels.KernelsApiService/SaveKernel",request,fetcher);
+ if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected the render.");
+ const ref=String(r.ref||"").replace(/^\/code\//,"");
+ if(ref!==owner+"/"+slug||!num(r.versionNumber))throw new SafeError("Submission uncertain. Check list_notebooks before retrying.");
+ return {...preview,submitted:true,notebook:slug,version:num(r.versionNumber),sessionId:explicitId(r)};
+}
 async function callTool(name,args,env,fetcher){
+ if(name==="generate_klein_image")return generateKlein(args,env,fetcher);
  if(name==="create_notebook"){
  if(args?.confirm!==true)throw new SafeError("Explicit confirmation required.");
  if(Object.keys(args).some(k=>!["owner","notebook","title","source","accelerator","datasets","confirm"].includes(k)))throw new SafeError("Invalid creation arguments.");
