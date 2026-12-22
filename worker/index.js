@@ -225,6 +225,9 @@ async function generateKlein(args,env,fetcher){
  if(m.ref!==owner+"/"+notebook||!m.isPrivate||!m.enableGpu||m.enableTpu||!m.datasetDataSources?.length||
     m.machineShape!=="NvidiaTeslaT4"||n.cells?.[6]?.cell_type!=="code"||
     !String(n.cells[6].source).includes("latest_image = make_image("))throw new SafeError("Unexpected Klein V6 template. No submission.");
+ // A copied CPU image pin can override accelerator selection. Allow Kaggle to select its GPU runtime.
+ n.metadata={...n.metadata,kaggle:{...n.metadata?.kaggle,accelerator:"nvidiaTeslaT4",isGpuEnabled:true,isTpuEnabled:false,isInternetEnabled:m.enableInternet===true}};
+ for(const key of ["dockerImageVersionId","dockerImage","dockerImagePinningType","docker_image","docker_image_pinning_type"])delete n.metadata.kaggle[key];
  n.cells=n.cells.slice(0,7);
  for(const c of n.cells)if(c.cell_type==="code"){c.outputs=[];c.execution_count=null;}
  // A JSON string literal keeps quotes and newlines in the prompt inside Python data.
@@ -233,12 +236,19 @@ async function generateKlein(args,env,fetcher){
    "latest_image = make_image(PROMPT, ("+size.replace("x",", ")+"), "+seed+", None)",
    "shutil.copyfile(latest_image, '/kaggle/working/klein.png')","release_model()"
  ].join("\n");
- const preview={owner,size,seed,filePath:"klein.png",private:true,accelerator:m.machineShape};
+ const preview={owner,size,seed,filePath:"klein.png",private:true,accelerator:"NvidiaTeslaT4",gpuCount:2,runtimeImage:"Kaggle GPU default (unpinned)"};
  if(!confirm)return {...preview,submitted:false};
  const suffix=crypto.randomUUID().slice(0,12).replace("-","");
  const slug="klein-image-"+suffix;
- const request=prepareSubmission({metadata:{...m,id:undefined,ref:owner+"/"+slug,title:"Klein Image "+suffix,kernelExecutionType:"SAVE_AND_RUN_ALL"},source:JSON.stringify(n),timeoutSeconds:1200});
- delete request.id;
+ const request=prepareSubmission({metadata:{
+   slug:owner+"/"+slug,newTitle:"Klein Image "+suffix,language:"python",kernelType:"notebook",
+   isPrivate:true,enableGpu:true,enableTpu:false,enableInternet:m.enableInternet===true,
+   machineShape:"NvidiaTeslaT4",datasetDataSources:m.datasetDataSources,
+   ...(Array.isArray(m.kernelDataSources)?{kernelDataSources:m.kernelDataSources}:{}),
+   ...(Array.isArray(m.competitionDataSources)?{competitionDataSources:m.competitionDataSources}:{}),
+   ...(Array.isArray(m.modelDataSources)?{modelDataSources:m.modelDataSources}:{}),
+   kernelExecutionType:"SAVE_AND_RUN_ALL"
+ },source:JSON.stringify(n),timeoutSeconds:1200});
  const r=await api(env,"kernels.KernelsApiService/SaveKernel",request,fetcher);
  if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected the render.");
  const ref=String(r.ref||"").replace(/^\/code\//,"");
