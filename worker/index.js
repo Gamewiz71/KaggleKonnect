@@ -1,0 +1,76 @@
+const version = "2026-07-28";
+const origin = "https://api.kaggle.com/v1/";
+const headers = {"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"};
+const json = (data,status=200)=>new Response(JSON.stringify(data),{status,headers});
+const schema = {type:"object",properties:{},additionalProperties:false};
+const tools = [
+ ["connection_status","Check whether Kaggle credentials and project configuration are present (does not expose credentials)."],
+ ["notebook_status","Read the configured Kaggle notebook version's execution status."],
+ ["dataset_info","Read metadata for the configured private dataset."],
+ ["output_files","List saved notebook output filenames and sizes; open the linked Kaggle output page to review files."],
+ ["execution_progress","Read selected operational progress messages from the configured notebook logs."]
+].map(([name,description])=>({name,description,inputSchema:schema,annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}}));
+
+class SafeError extends Error {}
+function config(env) {
+ const part = x=>typeof x==="string" && /^[a-z0-9][a-z0-9-]{0,100}$/i.test(x);
+ const ok = part(env.KAGGLE_OWNER) && part(env.KAGGLE_NOTEBOOK) && part(env.KAGGLE_DATASET);
+ const v = String(env.KAGGLE_VERSION||"6");
+ if(!ok || !/^[1-9]\d{0,5}$/.test(v)) throw new SafeError("Configure KAGGLE_OWNER, KAGGLE_NOTEBOOK, KAGGLE_DATASET and KAGGLE_VERSION in Site settings.");
+ return {owner:env.KAGGLE_OWNER, notebook:env.KAGGLE_NOTEBOOK, dataset:env.KAGGLE_DATASET, version:v};
+}
+function link(c,kind) {return kind==="dataset"?"https://www.kaggle.com/datasets/"+c.owner+"/"+c.dataset:"https://www.kaggle.com/code/"+c.owner+"/"+c.notebook+"?scriptVersionId=";}
+async function api(env,endpoint,body,fetcher) {
+ if(!env.KAGGLE_API_TOKEN) throw new SafeError("Kaggle token is missing. Add KAGGLE_API_TOKEN as a secret in Site settings.");
+ let resp;
+ try {
+   resp=await fetcher(origin+endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+env.KAGGLE_API_TOKEN,"Accept":"application/json"},body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(20000)});
+ } catch {throw new SafeError("Could not reach Kaggle. Check the connection and try again.");}
+ if(!resp.ok) throw new SafeError("Kaggle returned HTTP "+resp.status+". Check the token, notebook access and API availability.");
+ if(!resp.headers.get("content-type")?.includes("json")) throw new SafeError("Kaggle returned an unexpected response type.");
+ const reader=resp.body.getReader(),chunks=[];let size=0;
+ try {while(true){let {done,value}=await reader.read();if(done)break;size+=value.length;if(size>2*1024*1024){await reader.cancel();throw new SafeError("Kaggle response exceeds 2 MiB.");}chunks.push(value);}}
+ finally {reader.releaseLock();}
+ try {return JSON.parse(await new Blob(chunks).text());}catch{throw new SafeError("Kaggle returned invalid JSON.");}
+}
+const str=(x,n=200)=>typeof x==="string"?x.slice(0,n):null;
+const num=x=>Number.isFinite(Number(x))&&x!==undefined&&x!==null?Number(x):null;
+const cleanName=x=>typeof x==="string"&&/^[\w .()/-]{1,180}$/.test(x)&&!x.includes("..")&&!x.startsWith("/")?x:null;
+const progressLine=/^(GPU [01]\s+(?:Tesla )?T4\s+[\d.]+ of [\d.]+ GiB free|\d+ weight files · [\d.]+ GB · local loading only|Temporary copy · [\d.]+ of [\d.]+ GB|\d+ INT8 layers on cuda:[01]|Ready · diffusers · int8 · component split|Rendering \d+ × \d+ · seed \d+|diffusers · [\d.]+ s · GPU peak [\d.]+ \/ [\d.]+ GiB)$/;
+async function callTool(name,args,env,fetcher){
+ if(!tools.some(t=>t.name===name))throw new SafeError("Unknown tool.");
+ if(args!=null&&(typeof args!=="object"||Array.isArray(args)||Object.keys(args).length))throw new SafeError("This tool accepts no arguments.");
+ if(name==="connection_status") {let configured=false;try{config(env);configured=true;}catch{}return {configured,tokenPresent:!!env.KAGGLE_API_TOKEN,authenticated:false,detail:"Run notebook_status or dataset_info to test the live connection. A present token is not proof of authentication."};}
+ const c=config(env),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version}, notebookUrl="https://www.kaggle.com/code/"+c.owner+"/"+c.notebook;
+ if(name==="notebook_status"){const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);if(typeof r.status!=="string"&&typeof r.status!=="number")throw new SafeError("Unrecognized notebook status response.");return {version:c.version,status:r.status,notebookUrl};}
+ if(name==="dataset_info"){const r=await api(env,"datasets.DatasetApiService/GetDataset",{ownerSlug:c.owner,datasetSlug:c.dataset},fetcher);if(!r.title&&!r.id&&!r.datasetId)throw new SafeError("Unrecognized dataset response.");return {title:str(r.title),id:num(r.id??r.datasetId),totalBytes:num(r.totalBytes),url:link(c,"dataset")};}
+ const r=await api(env,"kernels.KernelsApiService/ListKernelSessionOutput",{...nb,pageSize:50},fetcher);
+ if(name==="execution_progress"){return {version:c.version,progress:typeof r.log==="string"?r.log.split(/\r?\n/).map(x=>x.trim()).filter(x=>progressLine.test(x)).slice(-40):[],notebookUrl,note:"Selected runtime progress only. Review full logs in Kaggle."};}
+ const raw=r.files??r.outputFiles??r.kernelOutputFiles;
+ if(!Array.isArray(raw))throw new SafeError("Unrecognized output file response. Open the notebook Output tab.");
+ return {version:c.version,files:raw.slice(0,50).map(f=>({name:cleanName(f.name??f.fileName),bytes:num(f.totalBytes??f.size??f.sizeBytes)})).filter(x=>x.name),more:!!r.nextPageToken,outputPage: notebookUrl+"/output",note:"Signed download URLs and file contents are not relayed."};
+}
+const page=`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KaggleKonnect</title><style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#10161e;color:#e9f2fc}body{margin:auto;padding:28px 20px;max-width:810px}h1{font-size:36px;letter-spacing:-.04em;margin:12px 0}p{color:#a8b9cd;line-height:1.55}section{border:1px solid #2a3b4f;background:#182331;padding:20px;border-radius:16px;margin-top:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}button{font:inherit;font-weight:600;padding:14px 12px;border:1px solid #3b596e;border-radius:10px;background:#24394b;color:#e9f2fc;cursor:pointer}button:hover{background:#30536a}button:focus-visible{outline:3px solid #59dbf0}pre{margin:16px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;color:#c8e4f2;font-size:14px}.accent{color:#62d5ed}small{color:#9bb0c5}</style></head><body><small class="accent">PRIVATE WORKSPACE</small><h1>KaggleKonnect</h1><p>Inspect the saved Kaggle notebook, dataset, execution progress and output files.</p><section><h2>Connection and notebook</h2><div class="grid"><button data-tool="connection_status">Connection status</button><button data-tool="notebook_status">Notebook status</button><button data-tool="dataset_info">Dataset</button><button data-tool="execution_progress">Progress</button><button data-tool="output_files">Output files</button></div><pre id="result" aria-live="polite">Choose a tool to check Kaggle.</pre></section><p>Kaggle credentials are held in server-side Site secrets. These tools do not start GPU sessions or modify notebooks.</p><script>
+const output=document.getElementById('result');
+for(const button of document.querySelectorAll('button[data-tool]'))button.addEventListener('click',async()=>{output.textContent='Checking…';try{const r=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:button.dataset.tool})});const d=await r.json();output.textContent=JSON.stringify(d,null,2)}catch{output.textContent='Could not complete the request.'}});
+</script></body></html>`;
+export function makeWorker(fetcher=fetch){return {async fetch(req,env={}){
+ const u=new URL(req.url),rpc=(id,result)=>json({jsonrpc:"2.0",id,result}),err=(id,code,message)=>json({jsonrpc:"2.0",id,error:{code,message}});
+ if(u.pathname==="/"&&req.method==="GET")return new Response(page,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"}});
+ if(!["/mcp","/api/inspect"].includes(u.pathname)||req.method!=="POST")return json({error:"Not found"},404);
+ // Sites authenticates requests before forwarding. Discovery contains only public schemas.
+ let b;try{if(Number(req.headers.get("content-length"))>16384)return json({error:"Request too large"},413);const body=await req.text();if(body.length>16384)return json({error:"Request too large"},413);b=JSON.parse(body);}catch{return err(null,-32700,"Invalid JSON");}
+ if(!b||typeof b!=="object"||Array.isArray(b))return err(null,-32600,"Invalid request");
+ if(u.pathname==="/mcp"){
+ if(b.jsonrpc!=="2.0")return err(b.id??null,-32600,"Invalid request");
+ if(b.method==="server/discover")return rpc(b.id,{supportedVersions:[version],capabilities:{tools:{}}});
+ if(b.method==="tools/list")return rpc(b.id,{tools});
+ if(b.method!=="tools/call")return err(b.id??null,-32601,"Method not found");
+ }
+ if(!req.headers.get("oai-authenticated-user-id"))return json({error:"Sign in to your private Site first."},401);
+ const name=u.pathname==="/mcp"?b.params?.name:b.name,args=u.pathname==="/mcp"?b.params?.arguments:{};
+ try{const value=await callTool(name,args,env,fetcher);return u.pathname==="/mcp"?rpc(b.id,{content:[{type:"text",text:JSON.stringify(value)}]}):json(value);}
+ catch(e){const message=e instanceof SafeError?e.message:"Unexpected integration error.";return u.pathname==="/mcp"?rpc(b.id,{isError:true,content:[{type:"text",text:message}]}):json({error:message},400);}
+ }};}
+export default makeWorker();
