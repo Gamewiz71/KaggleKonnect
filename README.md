@@ -32,3 +32,6 @@ Run npm test, npm run build, npm run validate. GitHub Actions runs these command
 Experimental tools now include get_notebook_source, prepare_notebook, run_notebook_by_name, save_notebook, restart_notebook and execution_logs. Restart checks session identity and refuses to submit until terminal status is observed; if cancellation remains pending, launch separately after checking status. The dashboard includes explicit confirmation for execution actions. Direct output downloads, quota reporting and dedicated dataset/parameter editing remain unimplemented. Accelerator and timeout fields require upstream schema verification. Mock tests do not establish live API compatibility. The existing deployed plugin is unchanged by repository commits.
 
 API reference: https://github.com/Kaggle/kaggle-cli
+
+## Official CLI fallback
+Install the official kaggle package and configure credentials locally. Run python scripts/kaggle_cli.py --help. Supported operations: pull, push, save without running, output, files, status, logs, quota. Push/save require explicit confirmation. This is a local operator tool, not a deployed MCP backend. No private output is uploaded to GitHub. The worker also provides edit_notebook_metadata for previewing dataset changes and optional dashboard status polling. Direct MCP downloads and quota remain pending.
