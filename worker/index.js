@@ -18,6 +18,7 @@ const tools = [
 tools.push({name:"batch_notebook_status",description:"Read status for up to ten selected notebooks without submitting runs.",inputSchema:{type:"object",properties:{notebooks:{type:"array",items:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},required:["owner","notebook"],additionalProperties:false},maxItems:10}},required:["notebooks"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"create_notebook",description:"Create and submit a new private Python notebook. Consumes quota if accelerated.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},title:{type:"string"},source:{type:"string"},accelerator:{type:"string",enum:["CPU","GPU","TPU"]},datasets:{type:"array",items:{type:"string"}},confirm:{type:"boolean"}},required:["notebook","title","source","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"batch_run_notebooks",description:"Submit up to three existing notebooks sequentially; stop on first uncertain or failed submission.",inputSchema:{type:"object",properties:{notebooks:{type:"array",items:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},required:["owner","notebook"],additionalProperties:false},maxItems:3},confirm:{type:"boolean"}},required:["notebooks","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
+tools.push({name:"recover_notebook",description:"Inspect a failed notebook and optionally submit one replacement run after explicit confirmation. Never retry an active or unknown run.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},confirm:{type:"boolean"}},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"download_output",description:"Retrieve any saved output file as base64, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"retrieve_image",description:"Retrieve a saved PNG, JPEG or WebP output as MCP image content, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"accelerator_quota",description:"Read current GPU and TPU quota statistics from Kaggle.",inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
@@ -119,6 +120,18 @@ async function callTool(name,args,env,fetcher){
  const prepared=[];for(const c of selections){const input=await retrieveSource({...c,version:Number(c.version)},env,fetcher);prepared.push(prepareSubmission(input));}
  const results=[];for(let i=0;i<prepared.length;i++){try{const r=await api(env,"kernels.KernelsApiService/SaveKernel",prepared[i],fetcher);if(r.error||r.errorMessage||r.success===false)throw new SafeError("Submission rejected.");results.push({notebook:selections[i].notebook,versionNumber:num(r.versionNumber),ref:str(r.ref)});}catch(e){return {results,stoppedAt:selections[i].notebook,note:"Check status before retrying; submission outcome may be uncertain."};}}
  return {results};
+ }
+ if(name==="recover_notebook"){
+ const c=config(env,args),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version};
+ const status=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);
+ const failed=["ERROR","FAILED","CANCELLED","CANCELED"].includes(String(status.status).toUpperCase());
+ if(!failed||args?.confirm!==true)return {status:status.status,failureMessage:str(status.failureMessage,1000),eligible:failed,submitted:false};
+ const source=await retrieveSource(args,env,fetcher),submission=prepareSubmission(source);
+ const latest=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",{userName:c.owner,kernelSlug:c.notebook},fetcher);
+ if(!["ERROR","FAILED","CANCELLED","CANCELED"].includes(String(latest.status).toUpperCase()))return {submitted:false,note:"Latest notebook run is not in a confirmed failed state."};
+ const r=await api(env,"kernels.KernelsApiService/SaveKernel",submission,fetcher);
+ if(r.error||r.errorMessage||r.success===false)throw new SafeError("Recovery submission rejected.");
+ return {submitted:true,versionNumber:num(r.versionNumber),note:"Verify latest status before retrying."};
  }
  if(name==="download_output")return retrieveImage(args,env,fetcher,true);
  if(name==="retrieve_image")return retrieveImage(args,env,fetcher);
