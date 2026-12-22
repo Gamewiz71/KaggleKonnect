@@ -35,3 +35,10 @@ API reference: https://github.com/Kaggle/kaggle-cli
 
 ## Official CLI fallback
 Install the official kaggle package and configure credentials locally. Run python scripts/kaggle_cli.py --help. Supported operations: pull, push, save without running, output, files, status, logs, quota. Push/save require explicit confirmation. This is a local operator tool, not a deployed MCP backend. No private output is uploaded to GitHub. The worker also provides edit_notebook_metadata for previewing dataset changes and optional dashboard status polling. Direct MCP downloads and quota remain pending.
+
+## V2 release notes
+25 MCP tools include private notebook creation, bounded batch runs, guarded recovery and session discovery. The public status API may omit session IDs; cancellation then requires a verified ID or the Kaggle UI. Recovery requires confirmation and must not be blindly retried after uncertain submissions.
+
+Large files and model weights: install the official Kaggle CLI, authenticate on the machine holding the files, and prepare a dataset-metadata.json. Run `python scripts/upload_dataset.py /path/to/files --mode create` to preview, then add `--confirm` to upload. Use `--mode version` for an existing dataset. This helper is not an MCP endpoint. Do not put credentials in the dataset directory.
+
+Release gate: npm test, npm run build and npm run validate must pass; deploy the worker to the existing private Site and preserve its secrets. Live write tests require explicit confirmation and may consume GPU quota.
