@@ -16,6 +16,7 @@ const tools = [
 ].map(([name,description])=>({name,description,inputSchema:schema,annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}}));
 
 tools.push({name:"batch_notebook_status",description:"Read status for up to ten selected notebooks without submitting runs.",inputSchema:{type:"object",properties:{notebooks:{type:"array",items:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},required:["owner","notebook"],additionalProperties:false},maxItems:10}},required:["notebooks"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
+tools.push({name:"download_output",description:"Retrieve any saved output file as base64, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"retrieve_image",description:"Retrieve a saved PNG, JPEG or WebP output as MCP image content, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"accelerator_quota",description:"Read current GPU and TPU quota statistics from Kaggle.",inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"stop_notebook",description:"Request cancellation of an active Kaggle run using its explicit numeric session ID. Never use the notebook version label as a session ID.",inputSchema:{type:"object",properties:{sessionId:{type:"integer",minimum:1}},required:["sessionId"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
@@ -79,10 +80,10 @@ const str=(x,n=200)=>typeof x==="string"?x.slice(0,n):null;
 const num=x=>Number.isFinite(Number(x))&&x!==undefined&&x!==null?Number(x):null;
 const cleanName=x=>typeof x==="string"&&/^[\w .()/-]{1,180}$/.test(x)&&!x.includes("..")&&!x.startsWith("/")?x:null;
 const progressLine=/^(GPU [01]\s+(?:Tesla )?T4\s+[\d.]+ of [\d.]+ GiB free|\d+ weight files · [\d.]+ GB · local loading only|Temporary copy · [\d.]+ of [\d.]+ GB|\d+ INT8 layers on cuda:[01]|Ready · diffusers · int8 · component split|Rendering \d+ × \d+ · seed \d+|diffusers · [\d.]+ s · GPU peak [\d.]+ \/ [\d.]+ GiB)$/;
-async function retrieveImage(args,env,fetcher){
+async function retrieveImage(args,env,fetcher,anyFile=false){
  if(!args||Object.keys(args).some(k=>!["owner","notebook","version","filePath"].includes(k)))throw new SafeError("Invalid image arguments.");
  const c=config(env,args),path=cleanName(args.filePath);
- if(!path||!/\.(png|jpe?g|webp)$/i.test(path))throw new SafeError("Select a PNG, JPEG or WebP output path.");
+ if(!path||!anyFile&&!/\.(png|jpe?g|webp)$/i.test(path))throw new SafeError("Select a PNG, JPEG or WebP output path.");
  const token=env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN;if(!token)throw new SafeError("Missing Kaggle token.");
  let response=await fetcher(origin+"kernels.KernelsApiService/DownloadKernelOutput",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({ownerSlug:c.owner,kernelSlug:c.notebook,filePath:path,versionNumber:Number(c.version)}),redirect:"manual",signal:AbortSignal.timeout(20000)});
  if([301,302,303,307,308].includes(response.status)){
@@ -95,11 +96,13 @@ async function retrieveImage(args,env,fetcher){
  try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>4194304){await reader.cancel();throw new SafeError("Image exceeds 4 MiB.");}chunks.push(value);}}finally{reader.releaseLock();}
  const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
  const png=bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71,jpeg=bytes[0]===255&&bytes[1]===216&&bytes[2]===255,webp=String.fromCharCode(...bytes.slice(0,4))==="RIFF"&&String.fromCharCode(...bytes.slice(8,12))==="WEBP";
- const mimeType=png?"image/png":jpeg?"image/jpeg":webp?"image/webp":null;if(!mimeType)throw new SafeError("Unrecognized image bytes.");
+ const mimeType=png?"image/png":jpeg?"image/jpeg":webp?"image/webp":null;if(!mimeType&&!anyFile)throw new SafeError("Unrecognized image bytes.");
  let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ if(anyFile)return {filePath:path,encoding:"base64",data:btoa(binary),bytes:size,mimeType:mimeType??"application/octet-stream"};
  return {image:{type:"image",data:btoa(binary),mimeType},filePath:path};
 }
 async function callTool(name,args,env,fetcher){
+ if(name==="download_output")return retrieveImage(args,env,fetcher,true);
  if(name==="retrieve_image")return retrieveImage(args,env,fetcher);
  if(name==="batch_notebook_status"){
  if(!Array.isArray(args?.notebooks)||args.notebooks.length<1||args.notebooks.length>10||Object.keys(args).some(k=>k!=="notebooks"))throw new SafeError("Select one to ten notebooks.");
