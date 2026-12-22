@@ -21,7 +21,7 @@ tools.push({name:"batch_run_notebooks",description:"Submit up to three existing 
 tools.push({name:"recover_notebook",description:"Inspect a failed notebook and optionally submit one replacement run after explicit confirmation. Never retry an active or unknown run.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},confirm:{type:"boolean"}},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"discover_session",description:"Check whether Kaggle exposes an explicit session ID for the selected notebook. Never substitute a version or kernel ID.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"download_output",description:"Retrieve any saved output file as base64, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
-tools.push({name:"retrieve_image",description:"Retrieve a saved PNG, JPEG or WebP output as MCP image content, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
+tools.push({name:"retrieve_image",description:"Retrieve a saved PNG, JPEG or WebP output up to 4 MiB. Use __notebook__.ipynb#last-png to extract the last displayed PNG from a saved notebook.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"accelerator_quota",description:"Read current GPU and TPU quota statistics from Kaggle.",inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"stop_notebook",description:"Request cancellation of an active Kaggle run using its explicit numeric session ID. Never use the notebook version label as a session ID.",inputSchema:{type:"object",properties:{sessionId:{type:"integer",minimum:1}},required:["sessionId"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"start_notebook",description:"Submit a new notebook run using an explicitly prepared Kaggle save request containing the original source and metadata. May consume GPU quota.",inputSchema:{type:"object",properties:{saveRequest:{type:"object"},confirm:{type:"boolean"}},required:["saveRequest","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
@@ -57,6 +57,7 @@ async function retrieveSource(args,env,fetcher){
  if(typeof source!=="string"||!metadata||typeof metadata!=="object"||Array.isArray(metadata))throw new SafeError("Source or complete metadata unavailable; refusing to construct a potentially incomplete submission.");
  return {source,metadata};
 }
+function kaggleToken(env) { return env.KAGGLE_API_TOKEN || env.KAGGLE_TOKEN || env.kaggle_token || ""; }
 function config(env,args={},kind="notebook") {
  const part = x=>typeof x==="string" && /^[a-z0-9][a-z0-9-]{0,100}$/i.test(x);
  const owner=args.owner??env.KAGGLE_OWNER, notebook=args.notebook??env.KAGGLE_NOTEBOOK, dataset=args.dataset??env.KAGGLE_DATASET;
@@ -67,10 +68,10 @@ function config(env,args={},kind="notebook") {
 }
 function link(c,kind) {return kind==="dataset"?"https://www.kaggle.com/datasets/"+c.owner+"/"+c.dataset:"https://www.kaggle.com/code/"+c.owner+"/"+c.notebook+"?scriptVersionId=";}
 async function api(env,endpoint,body,fetcher) {
- if(!(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN)) throw new SafeError("Kaggle token is missing. Add KAGGLE_TOKEN as a secret in Site settings.");
+ if(!(kaggleToken(env))) throw new SafeError("Kaggle token is missing. Add KAGGLE_TOKEN as a secret in Site settings.");
  let resp;
  try {
-   resp=await fetcher(origin+endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN),"Accept":"application/json"},body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(20000)});
+   resp=await fetcher(origin+endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+(kaggleToken(env)),"Accept":"application/json"},body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(20000)});
  } catch {throw new SafeError("Could not reach Kaggle. Check the connection and try again.");}
  if(!resp.ok) throw new SafeError("Kaggle returned HTTP "+resp.status+". Check the token, notebook access and API availability.");
  if(resp.status===204)return {};
@@ -78,32 +79,129 @@ async function api(env,endpoint,body,fetcher) {
  const reader=resp.body.getReader(),chunks=[];let size=0;
  try {while(true){let {done,value}=await reader.read();if(done)break;size+=value.length;if(size>2*1024*1024){await reader.cancel();throw new SafeError("Kaggle response exceeds 2 MiB.");}chunks.push(value);}}
  finally {reader.releaseLock();}
- try {return JSON.parse(await new Blob(chunks).text());}catch{throw new SafeError("Kaggle returned invalid JSON.");}
+ try {
+   const data=JSON.parse(await new Blob(chunks).text());
+   // KernelWorkerStatus.QUEUED is protobuf zero, omitted on the wire in an empty status response.
+   if(endpoint.endsWith("/GetKernelSessionStatus")&&data&&typeof data==="object"&&!Array.isArray(data)){
+     if(Object.keys(data).length===0)return {status:"QUEUED",inferred:true};
+     if(Number.isInteger(data.status))data.status=["QUEUED","RUNNING","COMPLETE","ERROR","CANCEL_REQUESTED","CANCEL_ACKNOWLEDGED","NEW_SCRIPT"][data.status]??"UNKNOWN";
+   }
+   return data;
+ }catch{throw new SafeError("Kaggle returned invalid JSON.");}
 }
 const str=(x,n=200)=>typeof x==="string"?x.slice(0,n):null;
 const num=x=>Number.isFinite(Number(x))&&x!==undefined&&x!==null?Number(x):null;
 const cleanName=x=>typeof x==="string"&&/^[\w .()/-]{1,180}$/.test(x)&&!x.includes("..")&&!x.startsWith("/")?x:null;
+function progressText(log){
+ try{
+   const entries=JSON.parse(log);
+   if(Array.isArray(entries))return entries.map(e=>typeof e?.data==="string"?e.data:"").join("\n");
+ }catch{}
+ return log;
+}
 const progressLine=/^(GPU [01]\s+(?:Tesla )?T4\s+[\d.]+ of [\d.]+ GiB free|\d+ weight files · [\d.]+ GB · local loading only|Temporary copy · [\d.]+ of [\d.]+ GB|\d+ INT8 layers on cuda:[01]|Ready · diffusers · int8 · component split|Rendering \d+ × \d+ · seed \d+|diffusers · [\d.]+ s · GPU peak [\d.]+ \/ [\d.]+ GiB)$/;
-async function retrieveImage(args,env,fetcher,anyFile=false){
+async function retrieveImage(args,env,fetcher,anyFile=false,probe=false){
  if(!args||Object.keys(args).some(k=>!["owner","notebook","version","filePath"].includes(k)))throw new SafeError("Invalid image arguments.");
+ if(!anyFile&&args.filePath==="__notebook__.ipynb#last-png"){
+   const saved=await retrieveImage({...args,filePath:"__notebook__.ipynb"},env,fetcher,true);
+   let notebook;
+   try{
+     const bytes=Uint8Array.from(atob(saved.data),ch=>ch.charCodeAt(0));
+     notebook=JSON.parse(new TextDecoder().decode(bytes));
+   }catch{throw new SafeError("Invalid saved notebook.");}
+   for(const cell of (notebook.cells??[]).slice().reverse()){
+     for(const item of (cell.outputs??[]).slice().reverse()){
+       const png=item.data?.["image/png"];
+       if(!png)continue;
+       const data=(Array.isArray(png)?png.join(""):String(png)).replace(/\s/g,"");
+       if(!data.startsWith("iVBORw0KGgo")||data.length>5592408)throw new SafeError("Invalid embedded PNG.");
+       return {image:{type:"image",data,mimeType:"image/png"},filePath:args.filePath};
+     }
+   }
+   throw new SafeError("No embedded PNG found in the saved notebook.");
+ }
  const c=config(env,args),path=cleanName(args.filePath);
  if(!path||!anyFile&&!/\.(png|jpe?g|webp)$/i.test(path))throw new SafeError("Select a PNG, JPEG or WebP output path.");
- const token=env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN;if(!token)throw new SafeError("Missing Kaggle token.");
+ const token=kaggleToken(env);if(!token)throw new SafeError("Missing Kaggle token.");
  let response=await fetcher(origin+"kernels.KernelsApiService/DownloadKernelOutput",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({ownerSlug:c.owner,kernelSlug:c.notebook,filePath:path,versionNumber:Number(c.version)}),redirect:"manual",signal:AbortSignal.timeout(20000)});
- if([301,302,303,307,308].includes(response.status)){
- let url;try{url=new URL(response.headers.get("location"));}catch{throw new SafeError("Invalid download redirect.");}
- if(url.protocol!=="https:"||url.username||url.password||url.port||!(url.hostname==="storage.googleapis.com"||url.hostname.endsWith(".storage.googleapis.com")))throw new SafeError("Unapproved download host.");
- response=await fetcher(url.href,{redirect:"error",signal:AbortSignal.timeout(20000)});
+ for(let hop=0;[301,302,303,307,308].includes(response.status);hop++){
+   if(hop>=3)throw new SafeError("Too many download redirects.");
+   let url;
+   try{url=new URL(response.headers.get("location"));}catch{throw new SafeError("Invalid download redirect.");}
+   const host=url.hostname;
+   const trusted=["storage.googleapis.com","kaggleusercontent.com"].some(domain=>host===domain||host.endsWith("."+domain));
+   if(url.protocol!=="https:"||url.username||url.password||url.port||!trusted)
+     throw new SafeError("Unapproved download host.");
+   await response.body?.cancel();
+   response=await fetcher(url.href,{redirect:"manual",signal:AbortSignal.timeout(20000)});
  }
- if(!response.ok||!response.body)throw new SafeError("Image download failed.");
+ if(!response.ok||!response.body)throw new SafeError("Output download failed (HTTP "+response.status+").");
+ if(probe){
+   const length=response.headers.get("content-length");
+   await response.body.cancel();
+   return {name:path,bytes:num(length)};
+ }
  const reader=response.body.getReader(),chunks=[];let size=0;
- try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>4194304){await reader.cancel();throw new SafeError("Image exceeds 4 MiB.");}chunks.push(value);}}finally{reader.releaseLock();}
+ try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>4194304){await reader.cancel();throw new SafeError("Output exceeds 4 MiB.");}chunks.push(value);}}finally{reader.releaseLock();}
  const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
  const png=bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71,jpeg=bytes[0]===255&&bytes[1]===216&&bytes[2]===255,webp=String.fromCharCode(...bytes.slice(0,4))==="RIFF"&&String.fromCharCode(...bytes.slice(8,12))==="WEBP";
  const mimeType=png?"image/png":jpeg?"image/jpeg":webp?"image/webp":null;if(!mimeType&&!anyFile)throw new SafeError("Unrecognized image bytes.");
  let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
  if(anyFile)return {filePath:path,encoding:"base64",data:btoa(binary),bytes:size,mimeType:mimeType??"application/octet-stream"};
  return {image:{type:"image",data:btoa(binary),mimeType},filePath:path};
+}
+const isActive=status=>["RUNNING","QUEUED",0,1].includes(status);
+function explicitId(r){
+ const value=r?.kernelSessionId??r?.sessionId??r?.kernelSession?.kernelSessionId??r?.kernelSession?.sessionId;
+ if(typeof value!=="number"&&!(typeof value==="string"&&/^[1-9]\d*$/.test(value)))return null;
+ return Number.isSafeInteger(+value)&&+value>0?+value:null;
+}
+// Search documents describe the latest notebook, never a selected historical run.
+async function streamSessionId(nb,env,fetcher){
+ const endpoint=origin+"kernels/logs/stream/"+nb.userName+"/"+nb.kernelSlug+"?versionLabel="+nb.versionLabel;
+ try{
+   const response=await fetcher(endpoint,{method:"GET",headers:{Authorization:"Bearer "+kaggleToken(env),Accept:"text/event-stream, */*"},redirect:"manual",signal:AbortSignal.timeout(4000)});
+   await response.body?.cancel();
+   if(!response.ok)return null;
+   return explicitId({kernelSessionId:response.headers.get("x-kaggle-kernel-session-id")??response.headers.get("x-kernel-session-id")});
+ }catch{return null;}
+}
+async function resolveSession(status,nb,env,fetcher){
+ const direct=explicitId(status);
+ if(direct)return {sessionId:direct,source:"status"};
+ const miss=reason=>({sessionId:null,reason});
+ if(nb.userName.toLowerCase()!==env.KAGGLE_OWNER?.toLowerCase())return miss("Only owned notebooks can be searched.");
+ try{
+   const {userName,kernelSlug}=nb;
+   const latest=await api(env,"kernels.KernelsApiService/GetKernel",{userName,kernelSlug},fetcher);
+   const m=latest.metadata;
+   if(!m||"v"+m.currentVersionNumber!==nb.versionLabel)return miss("Search only covers the latest version.");
+   if(m.ref?.toLowerCase()!==(userName+"/"+kernelSlug).toLowerCase())return miss("Notebook reference mismatch.");
+   const id=explicitId(latest)??explicitId(m);
+   if(id)return {sessionId:id,source:"metadata"};
+   const filters={listType:"API_LIST_TYPE_YOUR_WORK",documentTypes:["KERNEL"],query:m.title||kernelSlug};
+   let r=await api(env,"search.SearchApiService/ListEntities",{filters,pageSize:100},fetcher);
+   if(!r.documents?.length){
+     delete filters.query;
+     r=await api(env,"search.SearchApiService/ListEntities",{filters,pageSize:100,canonicalOrderBy:"LIST_SEARCH_CONTENT_ORDER_BY_DATE_UPDATED"},fetcher);
+   }
+   const rows=(r.documents??[]).filter(d=>d.kernelDocument&&!d.kernelDocument.isDraft&&
+     String(d.id)===String(m.id)&&m.id&&d.ownerUser?.userName?.toLowerCase()===userName.toLowerCase()&&
+     (!d.slug||d.slug===kernelSlug||d.slug===m.ref));
+   if(rows.length!==1){
+     if(isActive(status.status)){
+       const live=await streamSessionId(nb,env,fetcher);
+       if(live)return {sessionId:live,source:"Kaggle log stream header"};
+     }
+     const indexed=r.documents?.find(d=>String(d.id)===String(m.id)&&d.ownerUser?.userName?.toLowerCase()===userName.toLowerCase());
+     return {...miss("No unique indexed notebook match yet. Retry after Kaggle indexes the run."),indexed:!!indexed,draft:indexed?.kernelDocument?.isDraft,hasSessionId:!!explicitId(indexed?.kernelDocument),results:r.documents?.length??0};
+   }
+   const d=rows[0],sessionId=explicitId(d.kernelDocument);
+   if(!sessionId)return miss("Search has no explicit session ID.");
+   if(Number(m.currentVersionNumber)>1&&!(Date.parse(d.updateTime)>=Date.parse(m.lastRunTime)-1000))
+     return miss("Search has not caught up with this version.");
+   return {sessionId,source:"Kaggle search"};
+ }catch(e){return miss(e instanceof SafeError?e.message:"Session lookup unavailable.");}
 }
 async function callTool(name,args,env,fetcher){
  if(name==="create_notebook"){
@@ -113,7 +211,7 @@ async function callTool(name,args,env,fetcher){
  if(typeof args.title!=="string"||!args.title.trim()||args.title.length>100||typeof args.source!=="string"||!args.source.trim()||args.source.length>1000000||!["CPU","GPU","TPU"].includes(accelerator)||!Array.isArray(datasets)||!datasets.every(x=>typeof x==="string"&&/^[a-z0-9-]+\/[a-z0-9-]+$/i.test(x)))throw new SafeError("Invalid notebook creation parameters.");
  const r=await api(env,"kernels.KernelsApiService/SaveKernel",{slug:c.owner+"/"+c.notebook,newTitle:args.title,text:args.source,language:"python",kernelType:"script",isPrivate:true,enableInternet:false,enableGpu:accelerator==="GPU",enableTpu:accelerator==="TPU",datasetDataSources:datasets},fetcher);
  if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected creation.");
- return {ref:str(r.ref),versionNumber:num(r.versionNumber),kernelId:num(r.kernelId),note:"Verify notebook status before retrying."};
+ return {ref:str(r.ref),versionNumber:num(r.versionNumber),kernelId:num(r.kernelId),sessionId:explicitId(r),note:"Verify notebook status before retrying."};
  }
  if(name==="batch_run_notebooks"){
  if(args?.confirm!==true||!Array.isArray(args.notebooks)||args.notebooks.length<1||args.notebooks.length>3)throw new SafeError("Confirm one to three notebook submissions.");
@@ -135,16 +233,20 @@ async function callTool(name,args,env,fetcher){
  return {submitted:true,versionNumber:num(r.versionNumber),note:"Verify latest status before retrying."};
  }
  if(name==="discover_session"){
- const c=config(env,args),r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",{userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version},fetcher);
- const id=num(r.kernelSessionId??r.sessionId),sessionId=Number.isSafeInteger(id)&&id>0?id:null;
- return {sessionId,status:r.status??null,automaticCancellationAvailable:sessionId!==null,notebookUrl:"https://www.kaggle.com/code/"+c.owner+"/"+c.notebook,note:sessionId===null?"Public status API did not expose a session ID. Cancel in Kaggle UI or supply a verified session ID. Never substitute a version number.":"Explicit session ID returned by Kaggle."};
+   const c=config(env,args),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version};
+   const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);
+   const match=await resolveSession(r,nb,env,fetcher),sessionId=match.sessionId;
+   const active=isActive(r.status)&&!r.inferred;
+   return {...match,...(r.inferred?{inferred:true}:{}),status:r.status??null,version:c.version,automaticCancellationAvailable:active&&sessionId!==null,
+     notebookUrl:"https://www.kaggle.com/code/"+c.owner+"/"+c.notebook,
+     note:r.inferred?"Empty status response, likely queued. Check again before taking action.":!active?"No active run confirmed for this version.":sessionId===null?"Kaggle omitted the session ID. Use Kaggle to cancel, or supply a verified session ID.":"Kaggle returned an explicit session ID."};
  }
  if(name==="download_output")return retrieveImage(args,env,fetcher,true);
  if(name==="retrieve_image")return retrieveImage(args,env,fetcher);
  if(name==="batch_notebook_status"){
  if(!Array.isArray(args?.notebooks)||args.notebooks.length<1||args.notebooks.length>10||Object.keys(args).some(k=>k!=="notebooks"))throw new SafeError("Select one to ten notebooks.");
  const selections=args.notebooks.map(n=>config(env,n));const results=[];
- for(const c of selections){try{const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",{userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version},fetcher);results.push({owner:c.owner,notebook:c.notebook,version:c.version,status:r.status??null,sessionId:num(r.kernelSessionId??r.sessionId),failureMessage:str(r.failureMessage,1000)});}catch(e){results.push({owner:c.owner,notebook:c.notebook,version:c.version,error:e instanceof SafeError?e.message:"Status unavailable."});}}
+ for(const c of selections){try{const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",{userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version},fetcher);results.push({owner:c.owner,notebook:c.notebook,version:c.version,status:r.status??null,...(r.inferred?{inferred:true}:{}),sessionId:explicitId(r),failureMessage:str(r.failureMessage,1000)});}catch(e){results.push({owner:c.owner,notebook:c.notebook,version:c.version,error:e instanceof SafeError?e.message:"Status unavailable."});}}
  return {results};
  }
  if(!tools.some(t=>t.name===name))throw new SafeError("Unknown tool.");
@@ -169,15 +271,15 @@ async function callTool(name,args,env,fetcher){
  if(name==="restart_notebook"){
  const c=config(env,args),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version};
  const before=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);
- if(!Number.isSafeInteger(args.sessionId)||args.sessionId<1||num(before.kernelSessionId??before.sessionId)!==args.sessionId)throw new SafeError("Session ID does not match selected notebook.");
+ if(!Number.isSafeInteger(args.sessionId)||args.sessionId<1||before.inferred||!isActive(before.status)||(await resolveSession(before,nb,env,fetcher)).sessionId!==args.sessionId)throw new SafeError("Session ID does not match selected notebook.");
  const cancelled=await api(env,"kernels.KernelsApiService/CancelKernelSession",{kernelSessionId:args.sessionId},fetcher);
  if(cancelled.error||cancelled.errorMessage||cancelled.success===false)throw new SafeError("Cancellation rejected.");
  const after=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);
- if(!["CANCELLED","CANCELED","COMPLETE","ERROR","FAILED"].includes(String(after.status).toUpperCase()))return {restartSubmitted:false,cancellationRequested:true,note:"Wait for terminal status, then run notebook by name. Do not retry restart blindly."};
+ if(!["CANCELLED","CANCELED","CANCEL_ACKNOWLEDGED","COMPLETE","ERROR","FAILED"].includes(String(after.status).toUpperCase()))return {restartSubmitted:false,cancellationRequested:true,note:"Wait for terminal status, then run notebook by name. Do not retry restart blindly."};
  }
  const r=await api(env,"kernels.KernelsApiService/SaveKernel",submission,fetcher);
  if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected submission.");
- return {sessionId:num(r.kernelSessionId??r.sessionId),versionNumber:num(r.versionNumber),note:"Verify status before retrying."};
+ return {sessionId:explicitId(r),versionNumber:num(r.versionNumber),note:"Verify status before retrying."};
  }
  if(name==="stop_notebook"){
  if(Object.keys(args??{}).some(k=>k!=="sessionId"))throw new SafeError("Invalid cancellation arguments.");
@@ -191,21 +293,58 @@ async function callTool(name,args,env,fetcher){
  if(args?.confirm!==true||!args.saveRequest||typeof args.saveRequest!=="object"||Array.isArray(args.saveRequest))throw new SafeError("Explicit confirmation and a complete Kaggle save request are required.");
  const r=await api(env,"kernels.KernelsApiService/SaveKernel",args.saveRequest,fetcher);
  if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected submission.");
- return {sessionId:num(r.kernelSessionId??r.sessionId),versionNumber:num(r.versionNumber),note:"Submission returned; verify status. Do not retry blindly."};
+ return {sessionId:explicitId(r),versionNumber:num(r.versionNumber),note:"Submission returned; verify status. Do not retry blindly."};
  }
  if(args!=null&&(typeof args!=="object"||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))))throw new SafeError("Invalid tool arguments.");
  if(name==="accelerator_quota"){if(Object.keys(args??{}).length)throw new SafeError("No arguments expected.");const r=await api(env,"kernels.KernelsApiService/GetAcceleratorQuotaStatistics",{},fetcher);return {gpuQuota:r.gpuQuota??null,tpuQuota:r.tpuQuota??null,quotaRefreshTime:r.quotaRefreshTime??null};}
- if(name==="connection_status") {let configured=false;try{config(env);configured=true;}catch{}return {configured,tokenPresent:!!(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN),authenticated:false,detail:"Run notebook_status or dataset_info to test the live connection. A present token is not proof of authentication."};}
- if(name==="list_notebooks"||name==="list_datasets"){const owner=args?.owner??env.KAGGLE_OWNER;if(typeof owner!=="string"||!/^[a-z0-9][a-z0-9-]{0,100}$/i.test(owner))throw new SafeError("Invalid owner.");const notebook=name==="list_notebooks";const r=await api(env,notebook?"kernels.KernelsApiService/ListKernels":"datasets.DatasetApiService/ListDatasets",{userName:owner,pageSize:50,...(args?.pageToken?{pageToken:args.pageToken}:{})},fetcher);const items=Array.isArray(r)?r:r.kernels??r.datasets??r.items;if(!Array.isArray(items))throw new SafeError("Unrecognized list response. Fields: "+Object.keys(r).filter(k=>/^[a-zA-Z][a-zA-Z0-9_]{0,60}$/.test(k)).slice(0,20).join(", "));return {owner,items:items.slice(0,50).map(x=>({ref:str(x.ref??x.slug??x.kernelSlug??x.datasetSlug),title:str(x.title),id:num(x.id)})),more:!!r.nextPageToken,nextPageToken:str(r.nextPageToken,2048)};}
+ if(name==="connection_status") {let configured=false;try{config(env);configured=true;}catch{}return {configured,tokenPresent:!!(kaggleToken(env)),authenticated:false,detail:"Run notebook_status or dataset_info to test the live connection. A present token is not proof of authentication."};}
+ if(name==="list_notebooks"||name==="list_datasets"){
+   const owner=args?.owner??env.KAGGLE_OWNER;
+   if(typeof owner!=="string"||!/^[a-z0-9][a-z0-9-]{0,100}$/i.test(owner))throw new SafeError("Invalid owner.");
+   const notebook=name==="list_notebooks", mine=owner.toLowerCase()===env.KAGGLE_OWNER?.toLowerCase();
+   const endpoint=notebook?"kernels.KernelsApiService/ListKernels":"datasets.DatasetApiService/ListDatasets";
+   const filter=notebook?{user:owner,group:mine?"PROFILE":"EVERYONE"}:mine?{group:"DATASET_SELECTION_GROUP_MY"}:{group:"DATASET_SELECTION_GROUP_USER",user:owner};
+   const r=await api(env,endpoint,{...filter,pageSize:50,...(args?.pageToken?{pageToken:args.pageToken}:{})},fetcher);
+   const rows=Array.isArray(r)?r:r.kernels??r.datasets??r.items??(Object.keys(r).length===0?[]:null);
+   if(!Array.isArray(rows))throw new SafeError("Unrecognized list response.");
+   const items=[];
+   for(const x of rows){
+     if(!x)continue;
+     let ref=x.ref??x.slug??x.kernelSlug??x.datasetSlug;
+     if(typeof ref!=="string")continue;
+     if(!ref.includes("/"))ref=(x.ownerSlug??x.author??"")+"/"+ref;
+     if(ref.split("/")[0].toLowerCase()!==owner.toLowerCase()||ref.split("/").length!==2)continue;
+     items.push({ref:str(ref,256),title:str(x.title),id:num(x.id)});
+   }
+   return {owner,items,more:!!r.nextPageToken,nextPageToken:str(r.nextPageToken,2048)};
+ }
  const c=config(env,args??{},name==="dataset_info"?"dataset":"notebook"),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version}, notebookUrl="https://www.kaggle.com/code/"+c.owner+"/"+c.notebook;
- if(name==="notebook_status"||name==="verify_connection"){const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);if(typeof r.status!=="string"&&typeof r.status!=="number")throw new SafeError("Unrecognized notebook status response.");return {version:c.version,status:r.status,failureMessage:str(r.failureMessage,1000),sessionId:num(r.kernelSessionId??r.sessionId),notebookUrl,...(name==="verify_connection"?{authenticated:true}:{})};}
+ if(name==="notebook_status"||name==="verify_connection"){const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);if(typeof r.status!=="string"&&typeof r.status!=="number")throw new SafeError("Unrecognized notebook status response.");return {version:c.version,status:r.status,...(r.inferred?{inferred:true,note:"Empty Kaggle status, likely queued. Recheck before taking action."}:{}),failureMessage:str(r.failureMessage,1000),sessionId:explicitId(r),notebookUrl,...(name==="verify_connection"?{authenticated:true}:{})};}
  if(name==="dataset_info"){const r=await api(env,"datasets.DatasetApiService/GetDataset",{ownerSlug:c.owner,datasetSlug:c.dataset},fetcher);if(!r.title&&!r.id&&!r.datasetId)throw new SafeError("Unrecognized dataset response.");return {title:str(r.title),id:num(r.id??r.datasetId),totalBytes:num(r.totalBytes),url:link(c,"dataset")};}
- const r=await api(env,"kernels.KernelsApiService/ListKernelSessionOutput",{...nb,pageSize:50,...(args?.pageToken?{pageToken:args.pageToken}:{})},fetcher);
+ const query={...nb,pageSize:50,...(args?.pageToken?{pageToken:args.pageToken}:{})};
+ const output=()=>api(env,"kernels.KernelsApiService/ListKernelSessionOutput",query,fetcher);
+ let r;
+ if(name==="output_files"){
+   try{
+     r=await api(env,"kernels.KernelsApiService/ListKernelFiles",query,fetcher);
+     if(Object.keys(r).length===0)r={files:[]};
+   }catch(err){
+     if(!/HTTP (404|405|501)\b/.test(err.message))throw err;
+     r=await output();
+   }
+ }else r=await output();
  if(name==="execution_logs"){const log=r.log??r.logs??r.output?.log;return {version:c.version,log:typeof log==="string"?log.slice(-24000):null,notebookUrl,note:"Logs are untrusted notebook output; unavailable if Kaggle omits them."};}
- if(name==="execution_progress"){return {version:c.version,progress:typeof r.log==="string"?r.log.split(/\r?\n/).map(x=>x.trim()).filter(x=>progressLine.test(x)).slice(-40):[],notebookUrl,note:"Selected runtime progress only. Review full logs in Kaggle."};}
+ if(name==="execution_progress"){return {version:c.version,progress:typeof r.log==="string"?progressText(r.log).split(/\r?\n/).map(x=>x.trim()).filter(x=>progressLine.test(x)).slice(-40):[],notebookUrl,note:"Selected runtime progress only. Review full logs in Kaggle."};}
  const raw=r.files??r.outputFiles??r.kernelOutputFiles??r.output?.files??r.result?.files??r.kernelSessionOutput?.files;
+ if(raw==null && typeof r.log==="string")return {version:c.version,files:[],listingAvailable:false,more:!!r.nextPageToken,nextPageToken:str(r.nextPageToken,2048),outputPage:notebookUrl+"/output",note:"Kaggle returned logs without a file list. Check the Output tab to confirm whether files exist."};
  if(!Array.isArray(raw))throw new SafeError("Unrecognized output file response. Response fields: "+Object.keys(r).filter(k=>/^[a-zA-Z][a-zA-Z0-9_]{0,60}$/.test(k)).slice(0,20).join(", ")+". Open the notebook Output tab.");
- return {version:c.version,files:raw.slice(0,50).map(f=>({name:cleanName(f.name??f.fileName??f.path),bytes:num(f.totalBytes??f.size??f.sizeBytes)})).filter(x=>x.name),more:!!r.nextPageToken,nextPageToken:str(r.nextPageToken,2048),outputPage: notebookUrl+"/output",note:"Signed download URLs and file contents are not relayed."};
+ // Some generated files are downloadable even when Kaggle omits them from ListKernelFiles.
+ if(!raw.length&&!args?.pageToken&&!r.nextPageToken){
+   const checks=await Promise.allSettled(["__notebook__.ipynb","__results__.html"].map(filePath=>
+     retrieveImage({owner:c.owner,notebook:c.notebook,version:Number(c.version),filePath},env,fetcher,true,true)));
+   for(const check of checks)if(check.status==="fulfilled")raw.push(check.value);
+ }
+ return {version:c.version,listingAvailable:true,files:raw.filter(Boolean).map(f=>({name:cleanName(f.name??f.fileName??f.path),bytes:num(f.totalBytes??f.size??f.sizeBytes??f.bytes)})).filter(x=>x.name),more:!!r.nextPageToken,nextPageToken:str(r.nextPageToken,2048),outputPage: notebookUrl+"/output",note:"For an embedded image, use retrieve_image with __notebook__.ipynb#last-png."};
 }
 const page=`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KaggleKonnect</title><style>
 :root{color-scheme:dark;font-family:system-ui,sans-serif;background:#10161e;color:#e9f2fc}body{margin:auto;padding:28px 20px;max-width:810px}h1{font-size:36px;letter-spacing:-.04em;margin:12px 0}p{color:#a8b9cd;line-height:1.55}section{border:1px solid #2a3b4f;background:#182331;padding:20px;border-radius:16px;margin-top:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}button{font:inherit;font-weight:600;padding:14px 12px;border:1px solid #3b596e;border-radius:10px;background:#24394b;color:#e9f2fc;cursor:pointer}button:hover{background:#30536a}button:focus-visible{outline:3px solid #59dbf0}pre{margin:16px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;color:#c8e4f2;font-size:14px}.accent{color:#62d5ed}small{color:#9bb0c5}</style></head><body><small class="accent">PRIVATE WORKSPACE</small><h1>KaggleKonnect</h1><p>Inspect the saved Kaggle notebook, dataset, execution progress and output files.</p><section><h2>Connection and notebook</h2><p><label>Owner <input id="owner" placeholder="Configured owner"></label> <label>Notebook <input id="notebook" placeholder="Configured notebook"></label> <label>Version <input id="version" type="number" min="1" placeholder="Configured version"></label> <label>Dataset <input id="dataset" placeholder="Configured dataset"></label></p><div class="grid"><button data-tool="verify_connection">Verify connection</button><button data-tool="list_notebooks">List notebooks</button><button data-tool="list_datasets">List datasets</button><button data-tool="connection_status">Connection status</button><button data-tool="notebook_status">Notebook status</button><button data-tool="dataset_info">Dataset</button><button data-tool="execution_progress">Progress</button><button data-tool="execution_logs">Logs</button><button id="launch">Start selected notebook</button><button id="cancel">Stop session</button><button id="restart">Restart session</button><label><input type="checkbox" id="refresh"> Refresh status every 15 seconds</label><button data-tool="output_files">Output files</button></div><pre id="result" aria-live="polite">Choose a tool to check Kaggle.</pre></section><p>Kaggle credentials are held in server-side Site secrets. Execution tools can submit or cancel GPU sessions through MCP.</p><script>
