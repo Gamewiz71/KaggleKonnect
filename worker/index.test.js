@@ -29,3 +29,91 @@ test("creation defaults to private CPU script",async()=>{const w=makeWorker(asyn
 test("recovery never submits a running notebook",async()=>{let calls=0;const w=makeWorker(async()=>{calls++;return Response.json({status:"RUNNING"});});const response=await w.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"test"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"recover_notebook",arguments:{confirm:true}}})}),env);assert.equal((await result(response)).submitted,false);assert.equal(calls,1);});
 
 test("session discovery never substitutes kernel or version ID",async()=>{const w=makeWorker(async()=>Response.json({status:"RUNNING",kernelId:123,versionNumber:6}));const response=await w.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"test"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"discover_session",arguments:{}}})}),env);const data=await result(response);assert.equal(data.sessionId,null);assert.equal(data.automaticCancellationAvailable,false);});
+
+async function invoke(fetcher,name,args={}){
+ const response=await makeWorker(fetcher).fetch(new Request("https://private.example/mcp",{
+   method:"POST",headers:{"oai-authenticated-user-id":"tester"},
+   body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args}})
+ }),env);
+ const {result}=await response.json();
+ if(result.isError)throw new Error(result.content[0].text);
+ return JSON.parse(result.content[0].text);
+}
+test("owner filters reject foreign notebooks and datasets",async()=>{
+ for(const name of ["list_notebooks","list_datasets"]){
+   const r=await invoke(async(url,opts)=>{
+     const body=JSON.parse(opts.body);
+     assert.equal(body.group,name==="list_notebooks"?"PROFILE":"DATASET_SELECTION_GROUP_MY");
+     assert(!body.userName);
+     return Response.json({items:[{ref:"someone/foreign"},{ref:"Example/owned"}]});
+   },name);
+   assert.deepEqual(r.items.map(x=>x.ref),["Example/owned"]);
+ }
+});
+test("use file metadata endpoint, preserve size and pagination",async()=>{
+ const r=await invoke(async(url,opts)=>{
+   assert(url.endsWith("/ListKernelFiles"));
+   assert.equal(JSON.parse(opts.body).versionLabel,"v6");
+   return Response.json({files:[{name:"result.csv",size:"24"}],nextPageToken:"next"});
+ },"output_files");
+ assert.deepEqual(r.files,[{name:"result.csv",bytes:24}]);
+ assert.equal(r.nextPageToken,"next");
+});
+test("signed Kaggle downloads never forward authentication or follow foreign hosts",async()=>{
+ let count=0;
+ const f=async(url,opt)=>{
+   if(++count===1)return Response.redirect("https://files.kaggleusercontent.com/data");
+   assert.equal(opt.headers,undefined);
+   return new Response("example");
+ };
+ assert.equal((await invoke(f,"download_output",{filePath:"x.csv"})).bytes,7);
+ await assert.rejects(invoke(async()=>Response.redirect("https://kaggleusercontent.com.invalid/data"),"download_output",{filePath:"x.csv"}),/Unapproved/);
+});
+const doc={id:72,slug:"notebook",ownerUser:{userName:"example"},kernelDocument:{sessionId:901},updateTime:"2026-01-02T01:00:00Z"};
+function sessionMock(documents,status="RUNNING",version=6){
+ return async url=>{
+   if(url.endsWith("/GetKernelSessionStatus"))return Response.json({status});
+   if(url.endsWith("/GetKernel"))return Response.json({metadata:{ref:"example/notebook",id:72,currentVersionNumber:version,lastRunTime:"2026-01-02T01:00:00Z"}});
+   if(url.endsWith("/ListEntities"))return Response.json({documents});
+   return new Response(null,{status:404});
+ };
+}
+test("resolve a unique owned session and mark completed runs inactive",async()=>{
+ for(const status of ["RUNNING","COMPLETE"]){
+   const r=await invoke(sessionMock([doc],status),"discover_session");
+   assert.equal(r.sessionId,901);
+   assert.equal(r.automaticCancellationAvailable,status==="RUNNING");
+ }
+});
+test("reject stale, draft, mismatched, duplicate and historical search matches",async()=>{
+ for(const rows of [[],[doc,doc],[{...doc,id:74}],[{...doc,ownerUser:{userName:"other"}}],[{...doc,kernelDocument:{isDraft:true,sessionId:901}}],[{...doc,updateTime:"2025-02-02T00:00:00Z"}]]){
+   assert.equal((await invoke(sessionMock(rows),"discover_session")).sessionId,null);
+ }
+ assert.equal((await invoke(sessionMock([doc],"RUNNING",7),"discover_session")).sessionId,null);
+});
+test("submit cancellation only for an explicit positive session ID",async()=>{
+ let calls=0;
+ const f=async(url,opt)=>{
+   calls++;
+   assert(url.endsWith("/CancelKernelSession"));
+   assert.deepEqual(JSON.parse(opt.body),{kernelSessionId:901});
+   return Response.json({});
+ };
+ await assert.rejects(invoke(f,"stop_notebook",{sessionId:0}));
+ assert((await invoke(f,"stop_notebook",{sessionId:901})).requestAccepted);
+ assert.equal(calls,1);
+});
+
+test("retrieve the last embedded notebook PNG",async()=>{
+ const png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+ const w=makeWorker(async()=>Response.json({cells:[{outputs:[{data:{"image/png":png}}]},{outputs:[]}]}));
+ const response=await w.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"tester"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"retrieve_image",arguments:{filePath:"__notebook__.ipynb#last-png"}}})}),env);
+ const image=(await response.json()).result.content[0];
+ assert.equal(image.type,"image");
+ assert.equal(image.data,png);
+});
+test("empty protobuf status is tentative and never enables cancellation",async()=>{
+ const f=async()=>Response.json({});
+ assert.equal((await invoke(f,"notebook_status")).inferred,true);
+ assert.equal((await invoke(f,"discover_session")).automaticCancellationAvailable,false);
+});
