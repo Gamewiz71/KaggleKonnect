@@ -1,22 +1,34 @@
-# KaggleKonnect
+# KaggleKonnect V2
 
-A private ChatGPT Sites MCP integration for inspecting a configured Kaggle notebook and dataset. Deploy using a private Sites project with the MCP capability and server-side secret KAGGLE_API_TOKEN. Set the notebook owner, notebook slug, dataset slug, and notebook version using the variable names in .env.example.
+Private ChatGPT Sites MCP integration for Kaggle. Keep the Site owner-private. Store KAGGLE_TOKEN (or legacy KAGGLE_API_TOKEN) only in server-side secrets.
 
-Read-only tools: connection_status, notebook_status, dataset_info, output_files, execution_progress. Output files and raw logs can be reviewed on Kaggle. The tools do not run notebooks, expose tokens, modify resources, or proxy signed download URLs. They do not require GPU time.
+## Tools
+- connection_status: configuration check
+- verify_connection: live notebook access check
+- list_notebooks, list_datasets: experimental paginated discovery
+- notebook_status: status and session ID when supplied by Kaggle
+- dataset_info: dataset metadata
+- output_files: output names and sizes, pagination
+- execution_progress: selected runtime messages
+- start_notebook: experimental submission with explicit saveRequest and confirm=true
+- stop_notebook: experimental cancellation by explicit numeric sessionId
+
+Read tools accept owner, notebook, dataset, version and pageToken where applicable. Defaults are retained from Site settings. Never infer a session ID from a notebook version. Do not blindly retry a submission after timeout.
 
 ## Development
+Node 24, no third-party runtime dependencies.
+Run npm test, npm run build, npm run validate. GitHub Actions runs these commands on push.
 
-Node 24. No third-party runtime dependencies.
+## Release gates
+1. Verify CI passes.
+2. Verify discovery and output response schemas against live Kaggle.
+3. Verify SaveKernel and CancelKernelSession request and response schemas against official Kaggle clients.
+4. Implement source/metadata retrieval and preservation before enabling one-command reruns.
+5. Test execution on a disposable notebook with CPU before GPU tests.
+6. Verify cancellation and terminal state before restarting.
+7. Configure the actual private Site project ID in .openai/hosting.json and publish privately through Sites.
+8. Verify MCP discovery and live tools after deployment.
 
-```
-npm test
-npm run build
-npm run validate
-```
+Not yet implemented: automatic source retrieval, automatic restart, direct output downloads, general logs, quota reporting, notebook editing and creation convenience tools. Mock tests do not establish live API compatibility. The existing deployed plugin is unchanged by repository commits.
 
-The worker implements the Sites MCP discovery and tools protocol. The tests use a mock Kaggle API, so a real token is needed to verify live endpoint compatibility. For deployment, configure the Site's private project ID in .openai/hosting.json, with capabilities set to ["mcp"], and keep it owner-private. Do not publish until the intended private configuration is verified. The plugin is created when Sites publishes a private MCP-enabled Site.
-
-API references:
-- https://github.com/Kaggle/kaggle-cli
-- https://github.com/Kaggle/kaggle-cli/issues/1200
-- https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites
+API reference: https://github.com/Kaggle/kaggle-cli
