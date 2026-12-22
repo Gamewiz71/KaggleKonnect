@@ -16,7 +16,32 @@ const tools = [
 
 tools.push({name:"stop_notebook",description:"Request cancellation of an active Kaggle run using its explicit numeric session ID. Never use the notebook version label as a session ID.",inputSchema:{type:"object",properties:{sessionId:{type:"integer",minimum:1}},required:["sessionId"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"start_notebook",description:"Submit a new notebook run using an explicitly prepared Kaggle save request containing the original source and metadata. May consume GPU quota.",inputSchema:{type:"object",properties:{saveRequest:{type:"object"},confirm:{type:"boolean"}},required:["saveRequest","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
+const selection={owner:{type:"string"},notebook:{type:"string"},version:{type:"integer",minimum:1}};
+const launchFields={...selection,accelerator:{type:"string",maxLength:100},timeoutSeconds:{type:"integer",minimum:60,maximum:43200},confirm:{type:"boolean"}};
+for(const [name,description,properties,required,readOnly] of [
+ ["get_notebook_source","Experimental: retrieve notebook source and metadata.",selection,[],true],
+ ["prepare_notebook","Prepare a notebook submission from explicit source and metadata; does not submit.",{source:{type:"string"},metadata:{type:"object"},accelerator:{type:"string"},timeoutSeconds:{type:"integer",minimum:60,maximum:43200}},["source","metadata"],true],
+ ["run_notebook_by_name","Experimental: retrieve and resubmit a notebook preserving metadata.",launchFields,["confirm"],false],
+ ["save_notebook","Experimental: submit edited or new notebook source with explicit metadata.",{source:{type:"string"},metadata:{type:"object"},accelerator:{type:"string"},timeoutSeconds:{type:"integer",minimum:60,maximum:43200},confirm:{type:"boolean"}},["source","metadata","confirm"],false]
+])tools.push({name,description,inputSchema:{type:"object",properties,required,additionalProperties:false},annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:readOnly,openWorldHint:true}});
 class SafeError extends Error {}
+function prepareSubmission(args){
+ if(typeof args.source!=="string"||!args.source.trim()||args.source.length>1000000)throw new SafeError("Notebook source must be nonempty and under 1 million characters.");
+ if(!args.metadata||typeof args.metadata!=="object"||Array.isArray(args.metadata))throw new SafeError("Complete notebook metadata is required.");
+ const metadata=structuredClone(args.metadata);
+ if(!metadata.id&&!metadata.slug&&!metadata.kernelSlug)throw new SafeError("Notebook metadata must identify the target notebook.");
+ if(args.accelerator!==undefined){if(typeof args.accelerator!=="string"||! /^[a-zA-Z0-9 _-]{1,100}$/.test(args.accelerator))throw new SafeError("Invalid accelerator.");metadata.accelerator=args.accelerator;}
+ if(args.timeoutSeconds!==undefined){if(!Number.isInteger(args.timeoutSeconds)||args.timeoutSeconds<60||args.timeoutSeconds>43200)throw new SafeError("Invalid execution timeout.");metadata.timeoutSeconds=args.timeoutSeconds;}
+ return {...metadata,text:args.source};
+}
+async function retrieveSource(args,env,fetcher){
+ const c=config(env,args);
+ const r=await api(env,"kernels.KernelsApiService/GetKernel",{userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version},fetcher);
+ const source=r.text??r.source??r.blob?.source;
+ const metadata=r.metadata??r.kernelMetadata;
+ if(typeof source!=="string"||!metadata||typeof metadata!=="object"||Array.isArray(metadata))throw new SafeError("Source or complete metadata unavailable; refusing to construct a potentially incomplete submission.");
+ return {source,metadata};
+}
 function config(env,args={},kind="notebook") {
  const part = x=>typeof x==="string" && /^[a-z0-9][a-z0-9-]{0,100}$/i.test(x);
  const owner=args.owner??env.KAGGLE_OWNER, notebook=args.notebook??env.KAGGLE_NOTEBOOK, dataset=args.dataset??env.KAGGLE_DATASET;
@@ -46,6 +71,17 @@ const cleanName=x=>typeof x==="string"&&/^[\w .()/-]{1,180}$/.test(x)&&!x.includ
 const progressLine=/^(GPU [01]\s+(?:Tesla )?T4\s+[\d.]+ of [\d.]+ GiB free|\d+ weight files · [\d.]+ GB · local loading only|Temporary copy · [\d.]+ of [\d.]+ GB|\d+ INT8 layers on cuda:[01]|Ready · diffusers · int8 · component split|Rendering \d+ × \d+ · seed \d+|diffusers · [\d.]+ s · GPU peak [\d.]+ \/ [\d.]+ GiB)$/;
 async function callTool(name,args,env,fetcher){
  if(!tools.some(t=>t.name===name))throw new SafeError("Unknown tool.");
+ if(["get_notebook_source","prepare_notebook","run_notebook_by_name","save_notebook"].includes(name)){
+ const spec=tools.find(t=>t.name===name).inputSchema;
+ if(!args||typeof args!=="object"||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(spec.properties,k)))throw new SafeError("Invalid notebook arguments.");
+ if(name==="get_notebook_source")return retrieveSource(args,env,fetcher);
+ if(name==="prepare_notebook")return {saveRequest:prepareSubmission(args),note:"Prepared only; API schema not yet live verified."};
+ if(args.confirm!==true)throw new SafeError("Explicit confirmation required to submit a notebook.");
+ const input=name==="run_notebook_by_name"?{...args,...await retrieveSource(args,env,fetcher)}:args;
+ const r=await api(env,"kernels.KernelsApiService/SaveKernel",prepareSubmission(input),fetcher);
+ if(r.error||r.success===false)throw new SafeError("Kaggle rejected submission.");
+ return {sessionId:num(r.kernelSessionId??r.sessionId),versionNumber:num(r.versionNumber),note:"Verify status before retrying."};
+ }
  if(name==="stop_notebook"){
  if(Object.keys(args??{}).some(k=>k!=="sessionId"))throw new SafeError("Invalid cancellation arguments.");
  if(!Number.isSafeInteger(args?.sessionId)||args.sessionId<1)throw new SafeError("A positive numeric session ID is required.");
