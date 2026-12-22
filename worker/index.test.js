@@ -124,22 +124,37 @@ test("Klein preview never submits, live request copies to a new private notebook
  let saves=0;
  const f=async(url,options)=>{
    if(url.endsWith("/GetKernel"))return Response.json({
-     metadata:{id:45,ref:"example/"+cfg.KAGGLE_NOTEBOOK,slug:cfg.KAGGLE_NOTEBOOK,isPrivate:true,enableGpu:true,datasetDataSources:["example/weights"],machineShape:"NvidiaTeslaT4"},
-     blob:{source:JSON.stringify({cells:[...Array(6).fill({}),{cell_type:"code",source:"latest_image = make_image()"}]})}
+     metadata:{id:45,ref:"example/"+cfg.KAGGLE_NOTEBOOK,slug:cfg.KAGGLE_NOTEBOOK,isPrivate:true,enableGpu:true,datasetDataSources:["example/weights"],machineShape:"NvidiaTeslaT4",enableInternet:true,dockerImage:"gcr.io/kaggle-images/python@sha256:stale",dockerImagePinningType:"original"},
+     blob:{source:JSON.stringify({metadata:{kaggle:{dockerImageVersionId:123,accelerator:"none",isGpuEnabled:false}},cells:[...Array(6).fill({}),{cell_type:"code",source:"latest_image = make_image()"}]})}
    });
    saves++;
    const req=JSON.parse(options.body);
    assert.equal(req.id,undefined);
    assert.equal(req.isPrivate,true);
    assert.match(req.slug,/^example\/klein-image-/);
-   const code=JSON.parse(req.text).cells[6].source;
+   assert.equal(req.machineShape,"NvidiaTeslaT4");
+   assert.equal(req.enableGpu,true);
+   assert.equal(req.enableTpu,false);
+   assert.equal(req.enableInternet,true);
+   assert.deepEqual(req.datasetDataSources,["example/weights"]);
+   assert.equal(req.sessionTimeoutSeconds,1200);
+   assert.equal(req.dockerImage,undefined);
+   assert.equal(req.dockerImagePinningType,undefined);
+   const notebook=JSON.parse(req.text);
+   assert.equal(notebook.metadata.kaggle.accelerator,"nvidiaTeslaT4");
+   assert.equal(notebook.metadata.kaggle.isGpuEnabled,true);
+   assert.equal(notebook.metadata.kaggle.dockerImageVersionId,undefined);
+   const code=notebook.cells[6].source;
    assert(code.includes(JSON.stringify(prompt)));
    assert.equal(code.split("\n").length,5);
    return Response.json({ref:"/code/"+req.slug,versionNumber:1});
  };
  for(const confirm of [false,true]){
    const r=await makeWorker(f).fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"tester"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"generate_klein_image",arguments:{prompt,confirm}}})}),cfg);
-   assert.equal((await result(r)).submitted,confirm);
+   const data=await result(r);
+   assert.equal(data.submitted,confirm);
+   assert.equal(data.gpuCount,2);
+   assert.equal(data.runtimeImage,"Kaggle GPU default (unpinned)");
    assert.equal(saves,Number(confirm));
  }
 });
