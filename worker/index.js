@@ -5,6 +5,8 @@ const json = (data,status=200)=>new Response(JSON.stringify(data),{status,header
 const schema = {type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},dataset:{type:"string"},version:{type:"integer",minimum:1,maximum:999999}},additionalProperties:false};
 const tools = [
  ["connection_status","Check whether Kaggle credentials and project configuration are present (does not expose credentials)."],
+ ["list_notebooks","List notebooks owned by the selected or configured owner."],
+ ["list_datasets","List datasets owned by the selected or configured owner."],
  ["notebook_status","Read the selected or configured Kaggle notebook version's execution status."],
  ["dataset_info","Read metadata for the selected or configured dataset."],
  ["output_files","List saved notebook output filenames and sizes; open the linked Kaggle output page to review files."],
@@ -22,10 +24,10 @@ function config(env,args={},kind="notebook") {
 }
 function link(c,kind) {return kind==="dataset"?"https://www.kaggle.com/datasets/"+c.owner+"/"+c.dataset:"https://www.kaggle.com/code/"+c.owner+"/"+c.notebook+"?scriptVersionId=";}
 async function api(env,endpoint,body,fetcher) {
- if(!env.KAGGLE_API_TOKEN) throw new SafeError("Kaggle token is missing. Add KAGGLE_API_TOKEN as a secret in Site settings.");
+ if(!(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN)) throw new SafeError("Kaggle token is missing. Add KAGGLE_TOKEN as a secret in Site settings.");
  let resp;
  try {
-   resp=await fetcher(origin+endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+env.KAGGLE_API_TOKEN,"Accept":"application/json"},body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(20000)});
+   resp=await fetcher(origin+endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN),"Accept":"application/json"},body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(20000)});
  } catch {throw new SafeError("Could not reach Kaggle. Check the connection and try again.");}
  if(!resp.ok) throw new SafeError("Kaggle returned HTTP "+resp.status+". Check the token, notebook access and API availability.");
  if(!resp.headers.get("content-type")?.includes("json")) throw new SafeError("Kaggle returned an unexpected response type.");
@@ -41,7 +43,8 @@ const progressLine=/^(GPU [01]\s+(?:Tesla )?T4\s+[\d.]+ of [\d.]+ GiB free|\d+ w
 async function callTool(name,args,env,fetcher){
  if(!tools.some(t=>t.name===name))throw new SafeError("Unknown tool.");
  if(args!=null&&(typeof args!=="object"||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))))throw new SafeError("Invalid tool arguments.");
- if(name==="connection_status") {let configured=false;try{config(env);configured=true;}catch{}return {configured,tokenPresent:!!env.KAGGLE_API_TOKEN,authenticated:false,detail:"Run notebook_status or dataset_info to test the live connection. A present token is not proof of authentication."};}
+ if(name==="connection_status") {let configured=false;try{config(env);configured=true;}catch{}return {configured,tokenPresent:!!(env.KAGGLE_TOKEN||env.KAGGLE_API_TOKEN),authenticated:false,detail:"Run notebook_status or dataset_info to test the live connection. A present token is not proof of authentication."};}
+ if(name==="list_notebooks"||name==="list_datasets"){const owner=args?.owner??env.KAGGLE_OWNER;if(typeof owner!=="string"||!/^[a-z0-9][a-z0-9-]{0,100}$/i.test(owner))throw new SafeError("Invalid owner.");const notebook=name==="list_notebooks";const r=await api(env,notebook?"kernels.KernelsApiService/ListKernels":"datasets.DatasetApiService/ListDatasets",{userName:owner,pageSize:50},fetcher);const items=Array.isArray(r)?r:r.kernels??r.datasets??r.items;if(!Array.isArray(items))throw new SafeError("Unrecognized list response. Fields: "+Object.keys(r).filter(k=>/^[a-zA-Z][a-zA-Z0-9_]{0,60}$/.test(k)).slice(0,20).join(", "));return {owner,items:items.slice(0,50).map(x=>({ref:str(x.ref??x.slug??x.kernelSlug??x.datasetSlug),title:str(x.title),id:num(x.id)})),more:!!r.nextPageToken};}
  const c=config(env,args??{},name==="dataset_info"?"dataset":"notebook"),nb={userName:c.owner,kernelSlug:c.notebook,versionLabel:"v"+c.version}, notebookUrl="https://www.kaggle.com/code/"+c.owner+"/"+c.notebook;
  if(name==="notebook_status"){const r=await api(env,"kernels.KernelsApiService/GetKernelSessionStatus",nb,fetcher);if(typeof r.status!=="string"&&typeof r.status!=="number")throw new SafeError("Unrecognized notebook status response.");return {version:c.version,status:r.status,notebookUrl};}
  if(name==="dataset_info"){const r=await api(env,"datasets.DatasetApiService/GetDataset",{ownerSlug:c.owner,datasetSlug:c.dataset},fetcher);if(!r.title&&!r.id&&!r.datasetId)throw new SafeError("Unrecognized dataset response.");return {title:str(r.title),id:num(r.id??r.datasetId),totalBytes:num(r.totalBytes),url:link(c,"dataset")};}
