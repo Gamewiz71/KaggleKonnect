@@ -8,7 +8,7 @@ const worker=makeWorker(mock);
 async function rpc(method,params={},auth=true,e=env){return worker.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"Content-Type":"application/json",...(auth?{"oai-authenticated-user-id":"test-user"}:{})},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}),e);}
 const call=async(name,args={},auth=true,e=env)=>rpc("tools/call",{name,arguments:args},auth,e);
 const result=async response=>{let j=await response.json();return JSON.parse(j.result.content[0].text);};
-test("discovery and tool schema",async()=>{assert.deepEqual((await (await rpc("server/discover",{},false)).json()).result.supportedVersions,["2026-07-28"]);const tools=(await (await rpc("tools/list",{},false)).json()).result.tools;const expected=["connection_status","verify_connection","list_notebooks","list_datasets","notebook_status","dataset_info","output_files","execution_progress","execution_logs","stop_notebook","start_notebook","get_notebook_source","prepare_notebook","run_notebook_by_name","save_notebook","restart_notebook","edit_notebook_metadata","accelerator_quota","retrieve_image","batch_notebook_status","download_output","create_notebook","batch_run_notebooks","recover_notebook","discover_session"];assert.deepEqual(tools.map(t=>t.name).sort(),expected.sort());for(const t of tools){assert.equal(t.inputSchema.type,"object");assert.equal(typeof t.annotations.readOnlyHint,"boolean");}});
+test("discovery and tool schema",async()=>{assert.deepEqual((await (await rpc("server/discover",{},false)).json()).result.supportedVersions,["2026-07-28"]);const tools=(await (await rpc("tools/list",{},false)).json()).result.tools;const expected=["generate_klein_image","connection_status","verify_connection","list_notebooks","list_datasets","notebook_status","dataset_info","output_files","execution_progress","execution_logs","stop_notebook","start_notebook","get_notebook_source","prepare_notebook","run_notebook_by_name","save_notebook","restart_notebook","edit_notebook_metadata","accelerator_quota","retrieve_image","batch_notebook_status","download_output","create_notebook","batch_run_notebooks","recover_notebook","discover_session"];assert.deepEqual(tools.map(t=>t.name).sort(),expected.sort());for(const t of tools){assert.equal(t.inputSchema.type,"object");assert.equal(typeof t.annotations.readOnlyHint,"boolean");}});
 test("anonymous calls rejected",async()=>assert.equal((await call("notebook_status",{},false)).status,401));
 test("status and dataset",async()=>{assert.equal((await result(await call("notebook_status"))).status,"COMPLETE");assert.equal((await result(await call("dataset_info"))).totalBytes,34730000000);});
 test("output filenames only and safe log progress",async()=>{const x=await result(await call("output_files"));assert.deepEqual(x.files,[{name:"Klein/example.png",bytes:12}]);assert(!JSON.stringify(x).includes("signed-secret"));const y=await result(await call("execution_progress"));assert.deepEqual(y.progress,["252 INT8 layers on cuda:1","Ready · diffusers · int8 · component split"]);});
@@ -116,4 +116,30 @@ test("empty protobuf status is tentative and never enables cancellation",async()
  const f=async()=>Response.json({});
  assert.equal((await invoke(f,"notebook_status")).inferred,true);
  assert.equal((await invoke(f,"discover_session")).automaticCancellationAvailable,false);
+});
+
+test("Klein preview never submits, live request copies to a new private notebook",async()=>{
+ const cfg={...env,KAGGLE_NOTEBOOK:"flux-2-klein-9b-int8-dual-t4"};
+ const prompt='a "moon"\nprint(42)';
+ let saves=0;
+ const f=async(url,options)=>{
+   if(url.endsWith("/GetKernel"))return Response.json({
+     metadata:{id:45,ref:"example/"+cfg.KAGGLE_NOTEBOOK,slug:cfg.KAGGLE_NOTEBOOK,isPrivate:true,enableGpu:true,datasetDataSources:["example/weights"],machineShape:"NvidiaTeslaT4"},
+     blob:{source:JSON.stringify({cells:[...Array(6).fill({}),{cell_type:"code",source:"latest_image = make_image()"}]})}
+   });
+   saves++;
+   const req=JSON.parse(options.body);
+   assert.equal(req.id,undefined);
+   assert.equal(req.isPrivate,true);
+   assert.match(req.slug,/^example\/klein-image-/);
+   const code=JSON.parse(req.text).cells[6].source;
+   assert(code.includes(JSON.stringify(prompt)));
+   assert.equal(code.split("\n").length,5);
+   return Response.json({ref:"/code/"+req.slug,versionNumber:1});
+ };
+ for(const confirm of [false,true]){
+   const r=await makeWorker(f).fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"tester"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"generate_klein_image",arguments:{prompt,confirm}}})}),cfg);
+   assert.equal((await result(r)).submitted,confirm);
+   assert.equal(saves,Number(confirm));
+ }
 });
