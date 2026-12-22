@@ -44,7 +44,7 @@ test('source retrieval fails closed if metadata missing',async()=>{
 test('prepare preserves attachments and does not submit',async()=>{
  const w=makeWorker(async()=>{throw Error('must not call API')});
  const r=await (await invoke(w,'prepare_notebook',{source:'print(1)',metadata:{id:'owner/notebook',datasetSources:['owner/data']}})).json();
- assert.deepEqual(JSON.parse(r.result.content[0].text).saveRequest.datasetSources,['owner/data']);
+ assert.deepEqual(JSON.parse(r.result.content[0].text).saveRequest.datasetDataSources,['owner/data']);
 });
 test('status extracts numeric session ID',async()=>{
  const w=makeWorker(async()=>Response.json({status:'RUNNING',kernelSessionId:123}));
