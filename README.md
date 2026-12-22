@@ -29,6 +29,6 @@ Run npm test, npm run build, npm run validate. GitHub Actions runs these command
 7. Configure the actual private Site project ID in .openai/hosting.json and publish privately through Sites.
 8. Verify MCP discovery and live tools after deployment.
 
-Not yet implemented: automatic source retrieval, automatic restart, direct output downloads, general logs, quota reporting, notebook editing and creation convenience tools. Mock tests do not establish live API compatibility. The existing deployed plugin is unchanged by repository commits.
+Experimental tools now include get_notebook_source, prepare_notebook, run_notebook_by_name, save_notebook, restart_notebook and execution_logs. Restart checks session identity and refuses to submit until terminal status is observed; if cancellation remains pending, launch separately after checking status. The dashboard includes explicit confirmation for execution actions. Direct output downloads, quota reporting and dedicated dataset/parameter editing remain unimplemented. Accelerator and timeout fields require upstream schema verification. Mock tests do not establish live API compatibility. The existing deployed plugin is unchanged by repository commits.
 
 API reference: https://github.com/Kaggle/kaggle-cli
