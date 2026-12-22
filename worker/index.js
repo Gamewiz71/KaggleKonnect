@@ -16,6 +16,8 @@ const tools = [
 ].map(([name,description])=>({name,description,inputSchema:schema,annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}}));
 
 tools.push({name:"batch_notebook_status",description:"Read status for up to ten selected notebooks without submitting runs.",inputSchema:{type:"object",properties:{notebooks:{type:"array",items:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},required:["owner","notebook"],additionalProperties:false},maxItems:10}},required:["notebooks"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
+tools.push({name:"create_notebook",description:"Create and submit a new private Python notebook. Consumes quota if accelerated.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},title:{type:"string"},source:{type:"string"},accelerator:{type:"string",enum:["CPU","GPU","TPU"]},datasets:{type:"array",items:{type:"string"}},confirm:{type:"boolean"}},required:["notebook","title","source","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
+tools.push({name:"batch_run_notebooks",description:"Submit up to three existing notebooks sequentially; stop on first uncertain or failed submission.",inputSchema:{type:"object",properties:{notebooks:{type:"array",items:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"}},required:["owner","notebook"],additionalProperties:false},maxItems:3},confirm:{type:"boolean"}},required:["notebooks","confirm"],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true}});
 tools.push({name:"download_output",description:"Retrieve any saved output file as base64, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"retrieve_image",description:"Retrieve a saved PNG, JPEG or WebP output as MCP image content, up to 4 MiB.",inputSchema:{type:"object",properties:{owner:{type:"string"},notebook:{type:"string"},version:{type:"integer"},filePath:{type:"string"}},required:["filePath"],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 tools.push({name:"accelerator_quota",description:"Read current GPU and TPU quota statistics from Kaggle.",inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
@@ -102,6 +104,22 @@ async function retrieveImage(args,env,fetcher,anyFile=false){
  return {image:{type:"image",data:btoa(binary),mimeType},filePath:path};
 }
 async function callTool(name,args,env,fetcher){
+ if(name==="create_notebook"){
+ if(args?.confirm!==true)throw new SafeError("Explicit confirmation required.");
+ if(Object.keys(args).some(k=>!["owner","notebook","title","source","accelerator","datasets","confirm"].includes(k)))throw new SafeError("Invalid creation arguments.");
+ const c=config(env,args),datasets=args.datasets??[],accelerator=args.accelerator??"CPU";
+ if(typeof args.title!=="string"||!args.title.trim()||args.title.length>100||typeof args.source!=="string"||!args.source.trim()||args.source.length>1000000||!["CPU","GPU","TPU"].includes(accelerator)||!Array.isArray(datasets)||!datasets.every(x=>typeof x==="string"&&/^[a-z0-9-]+\/[a-z0-9-]+$/i.test(x)))throw new SafeError("Invalid notebook creation parameters.");
+ const r=await api(env,"kernels.KernelsApiService/SaveKernel",{slug:c.owner+"/"+c.notebook,newTitle:args.title,text:args.source,language:"python",kernelType:"script",isPrivate:true,enableInternet:false,enableGpu:accelerator==="GPU",enableTpu:accelerator==="TPU",datasetDataSources:datasets},fetcher);
+ if(r.error||r.errorMessage||r.success===false)throw new SafeError("Kaggle rejected creation.");
+ return {ref:str(r.ref),versionNumber:num(r.versionNumber),kernelId:num(r.kernelId),note:"Verify notebook status before retrying."};
+ }
+ if(name==="batch_run_notebooks"){
+ if(args?.confirm!==true||!Array.isArray(args.notebooks)||args.notebooks.length<1||args.notebooks.length>3)throw new SafeError("Confirm one to three notebook submissions.");
+ const selections=args.notebooks.map(n=>config(env,n));if(new Set(selections.map(c=>c.owner+"/"+c.notebook)).size!==selections.length)throw new SafeError("Duplicate notebook selection.");
+ const prepared=[];for(const c of selections){const input=await retrieveSource({...c,version:Number(c.version)},env,fetcher);prepared.push(prepareSubmission(input));}
+ const results=[];for(let i=0;i<prepared.length;i++){try{const r=await api(env,"kernels.KernelsApiService/SaveKernel",prepared[i],fetcher);if(r.error||r.errorMessage||r.success===false)throw new SafeError("Submission rejected.");results.push({notebook:selections[i].notebook,versionNumber:num(r.versionNumber),ref:str(r.ref)});}catch(e){return {results,stoppedAt:selections[i].notebook,note:"Check status before retrying; submission outcome may be uncertain."};}}
+ return {results};
+ }
  if(name==="download_output")return retrieveImage(args,env,fetcher,true);
  if(name==="retrieve_image")return retrieveImage(args,env,fetcher);
  if(name==="batch_notebook_status"){
