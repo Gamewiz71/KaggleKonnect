@@ -1,0 +1,17 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {makeWorker} from "./index.js";
+const env={KAGGLE_API_TOKEN:"dummy-token-for-local-test",KAGGLE_OWNER:"example",KAGGLE_NOTEBOOK:"notebook",KAGGLE_DATASET:"dataset",KAGGLE_VERSION:"6"};
+const requests=[];
+const mock=async(url,opt)=>{requests.push([url,opt]);const body=JSON.parse(opt.body);assert.equal(opt.headers.Authorization,"Bearer "+env.KAGGLE_API_TOKEN);assert.equal(opt.redirect,"error");const result=url.endsWith("GetKernelSessionStatus")?(assert.equal(body.versionLabel,"v6"),{status:"COMPLETE"}):url.endsWith("GetDataset")?{title:"Example Dataset",totalBytes:34730000000}: {files:[{name:"Klein/example.png",sizeBytes:12,url:"https://signed-secret.invalid/secret"},{name:"../secret"}],log:"252 INT8 layers on cuda:1\nKAGGLE_API_TOKEN=supersecret\nReady · diffusers · int8 · component split"};return Response.json(result);};
+const worker=makeWorker(mock);
+async function rpc(method,params={},auth=true,e=env){return worker.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"Content-Type":"application/json",...(auth?{"oai-authenticated-user-id":"test-user"}:{})},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}),e);}
+const call=async(name,args={},auth=true,e=env)=>rpc("tools/call",{name,arguments:args},auth,e);
+const result=async response=>{let j=await response.json();return JSON.parse(j.result.content[0].text);};
+test("discovery and tool schema",async()=>{assert.deepEqual((await (await rpc("server/discover",{},false)).json()).result.supportedVersions,["2026-07-28"]);assert.equal((await (await rpc("tools/list",{},false)).json()).result.tools.length,5);});
+test("anonymous calls rejected",async()=>assert.equal((await call("notebook_status",{},false)).status,401));
+test("status and dataset",async()=>{assert.equal((await result(await call("notebook_status"))).status,"COMPLETE");assert.equal((await result(await call("dataset_info"))).totalBytes,34730000000);});
+test("output filenames only and safe log progress",async()=>{const x=await result(await call("output_files"));assert.deepEqual(x.files,[{name:"Klein/example.png",bytes:12}]);assert(!JSON.stringify(x).includes("signed-secret"));const y=await result(await call("execution_progress"));assert.deepEqual(y.progress,["252 INT8 layers on cuda:1","Ready · diffusers · int8 · component split"]);});
+test("missing token and arbitrary calls fail closed",async()=>{let before=requests.length;for(const r of [await call("notebook_status",{},true,{...env,KAGGLE_API_TOKEN:""}),await call("execute_kernel"),await call("notebook_status",{url:"https://example.invalid"})])assert.equal((await r.json()).result.isError,true);assert.equal(requests.length,before);});
+test("connection status does not expose or assert authentication",async()=>{const x=await result(await call("connection_status"));assert.equal(x.tokenPresent,true);assert.equal(x.authenticated,false);assert(!JSON.stringify(x).includes(env.KAGGLE_API_TOKEN));});
+test("upstream auth/redirect response is sanitized",async()=>{const w=makeWorker(async()=>new Response("credential secret",{status:403}));let r=await w.fetch(new Request("https://private.example/mcp",{method:"POST",headers:{"oai-authenticated-user-id":"test"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"notebook_status"}})}),env);let j=await r.json();assert(j.result.isError);assert(!JSON.stringify(j).includes("credential secret"));});
